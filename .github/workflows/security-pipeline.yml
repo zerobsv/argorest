@@ -123,7 +123,7 @@ jobs:
           target: ${{ steps.build.outputs.target_url }}
           fail_action: false
           allow_issue_writing: false
-          artifact_name: zap-baseline-report-${{ github.run_id }}:${{ github.sha }}
+          artifact_name: zap-baseline-report-${{ github.run_id }}${{ github.sha }}
 
       - name: Step 5 - Scan image and create CycloneDX SBOM
         id: trivy
