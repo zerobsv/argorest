@@ -78,6 +78,24 @@ sudo install -m 555 argocd-linux-amd64 /usr/local/bin/argocd
 rm argocd-linux-amd64
 ```
 
+## Container security workflow
+
+The [security pipeline](.github/workflows/security-pipeline.yml) builds and
+starts the Dockerfile image, runs Sonarless SAST and OWASP ZAP baseline DAST,
+and scans the image with Trivy. SAST findings fail the workflow; ZAP alerts
+fail its DAST step; and HIGH or CRITICAL image vulnerabilities fail the Trivy
+step. A CycloneDX SBOM is uploaded as a workflow artifact, including when a
+later security check fails.
+
+The workflow runs on GitHub-hosted `ubuntu-latest`. Such runners cannot access
+a Minikube cluster running on a developer's machine, so the two Argo CD sync
+attempts are best-effort and will fail unless the runner can reach the cluster.
+The workflow attempts to forward the Argo CD server to `127.0.0.1:8080`.
+Configure an `ARGOCD_AUTH_TOKEN` Actions secret with a token that can sync the
+`document-server` application. The final sync is attempted only when DAST and
+the image scan pass. To sync a local Minikube cluster, use a self-hosted runner
+on the Minikube machine instead.
+
 ## Staged deployment with Argo CD
 
 #### Get admin password

@@ -1,0 +1,195 @@
+name: Container security pipeline
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: argorest-minikube-security-pipeline
+  cancel-in-progress: false
+
+jobs:
+  security-pipeline:
+    name: Build, scan, and sync
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      IMAGE_NAME: document-server
+      IMAGE_TAG: ${{ github.sha }}
+      CONTAINER_NAME: document-server-ci-${{ github.run_id }}-${{ github.run_attempt }}
+      ARGOCD_SERVER: 127.0.0.1:8080
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Step 1 - Build and start the application container
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --pull --file Dockerfile --tag "${IMAGE_NAME}:${IMAGE_TAG}" .
+          docker run --detach --rm \
+            --name "$CONTAINER_NAME" \
+            --publish 8000:8000 \
+            "${IMAGE_NAME}:${IMAGE_TAG}"
+
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:8000/openapi.json >/dev/null; then
+              break
+            fi
+            if [ "$attempt" -eq 30 ]; then
+              docker logs "$CONTAINER_NAME"
+              echo "Application did not become ready on port 8000." >&2
+              exit 1
+            fi
+            sleep 2
+          done
+
+          runner_ip="$(ip -4 route get 1.1.1.1 | awk '{for (i = 1; i <= NF; i++) if ($i == "src") {print $(i + 1); exit}}')"
+          if [ -z "$runner_ip" ]; then
+            echo "Could not determine the runner's reachable IPv4 address for ZAP." >&2
+            exit 1
+          fi
+          echo "target_url=http://${runner_ip}:8000" >> "$GITHUB_OUTPUT"
+
+      - name: Step 2 - Run Sonarless SAST
+        uses: gitricko/sonarless@v1.4
+        with:
+          sonar-metrics-path: ./sonar-metrics.json
+
+      - name: Step 2 - Fail if SAST reports vulnerabilities
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s sonar-metrics.json
+          vulnerabilities="$(jq -er '.component.measures[] | select(.metric == "vulnerabilities") | .value' sonar-metrics.json)"
+          if [ "$vulnerabilities" != "0" ]; then
+            echo "SAST found ${vulnerabilities} vulnerabilities; failing the build." >&2
+            exit 1
+          fi
+
+      - name: Step 3 - Best-effort Argo CD sync before DAST
+        continue-on-error: true
+        shell: bash
+        env:
+          ARGOCD_AUTH_TOKEN: ${{ secrets.ARGOCD_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          kubectl -n argocd port-forward --address 127.0.0.1 \
+            svc/argocd-server 8080:443 >"$RUNNER_TEMP/argocd-port-forward.log" 2>&1 &
+          port_forward_pid=$!
+          trap 'kill "$port_forward_pid" 2>/dev/null || true' EXIT
+
+          ready=false
+          for attempt in $(seq 1 30); do
+            if curl --insecure --fail --silent "https://${ARGOCD_SERVER}/healthz" >/dev/null; then
+              ready=true
+              break
+            fi
+            if ! kill -0 "$port_forward_pid" 2>/dev/null; then
+              cat "$RUNNER_TEMP/argocd-port-forward.log"
+              exit 1
+            fi
+            sleep 2
+          done
+          if [ "$ready" != true ]; then
+            cat "$RUNNER_TEMP/argocd-port-forward.log"
+            echo "Argo CD did not become reachable." >&2
+            exit 1
+          fi
+          if [ -z "$ARGOCD_AUTH_TOKEN" ]; then
+            echo "Set the ARGOCD_AUTH_TOKEN repository or organization secret." >&2
+            exit 1
+          fi
+
+          argocd app sync document-server \
+            --server "$ARGOCD_SERVER" \
+            --auth-token "$ARGOCD_AUTH_TOKEN" \
+            --insecure \
+            --grpc-web \
+            --timeout 120
+
+      - name: Step 4 - Run OWASP ZAP baseline DAST
+        id: zap
+        uses: zaproxy/action-baseline@v0.14.0
+        with:
+          target: ${{ steps.build.outputs.target_url }}
+          fail_action: true
+          allow_issue_writing: false
+          artifact_name: zap-baseline-report
+
+      - name: Step 5 - Scan image and create CycloneDX SBOM
+        id: trivy
+        if: ${{ always() && steps.build.outcome == 'success' }}
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
+          format: cyclonedx
+          output: sbom.cdx.json
+          vuln-type: os,library
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+
+      - name: Upload container SBOM
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: container-sbom-${{ github.run_id }}
+          path: sbom.cdx.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Step 6 - Best-effort Argo CD sync after successful DAST and image scan
+        if: ${{ always() && steps.zap.outcome == 'success' && steps.trivy.outcome == 'success' }}
+        continue-on-error: true
+        shell: bash
+        env:
+          ARGOCD_AUTH_TOKEN: ${{ secrets.ARGOCD_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          kubectl -n argocd port-forward --address 127.0.0.1 \
+            svc/argocd-server 8080:443 >"$RUNNER_TEMP/argocd-port-forward.log" 2>&1 &
+          port_forward_pid=$!
+          trap 'kill "$port_forward_pid" 2>/dev/null || true' EXIT
+
+          ready=false
+          for attempt in $(seq 1 30); do
+            if curl --insecure --fail --silent "https://${ARGOCD_SERVER}/healthz" >/dev/null; then
+              ready=true
+              break
+            fi
+            if ! kill -0 "$port_forward_pid" 2>/dev/null; then
+              cat "$RUNNER_TEMP/argocd-port-forward.log"
+              exit 1
+            fi
+            sleep 2
+          done
+          if [ "$ready" != true ]; then
+            cat "$RUNNER_TEMP/argocd-port-forward.log"
+            echo "Argo CD did not become reachable." >&2
+            exit 1
+          fi
+          if [ -z "$ARGOCD_AUTH_TOKEN" ]; then
+            echo "Set the ARGOCD_AUTH_TOKEN repository or organization secret." >&2
+            exit 1
+          fi
+
+          argocd app sync document-server \
+            --server "$ARGOCD_SERVER" \
+            --auth-token "$ARGOCD_AUTH_TOKEN" \
+            --insecure \
+            --grpc-web \
+            --timeout 120
+
+      - name: Stop application container
+        if: ${{ always() }}
+        shell: bash
+        run: docker stop "$CONTAINER_NAME" || true
